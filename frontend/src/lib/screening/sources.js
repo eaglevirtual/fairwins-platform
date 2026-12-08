@@ -93,7 +93,6 @@ const GUARD_ABI = [
   'function isAllowed(address account) view returns (bool)',
   'function isDenied(address account) view returns (bool)',
 ]
-const ORACLE_ABI = ['function isSanctioned(address addr) view returns (bool)']
 const FREEZE_ABI = {
   isBlacklisted: ['function isBlacklisted(address account) view returns (bool)'],
   isBlackListed: ['function isBlackListed(address account) view returns (bool)'],
@@ -143,23 +142,36 @@ function guardSource(chainId, address) {
   }
 }
 
+// Replaces the retired Chainalysis Sanctions Oracle smart contract (stopped updating March 2026).
+// OpenAPI 2.0.0: https://eaglevirtual.com/api#chainalysis-migration
+const EAGLE_VIRTUAL_CHECK_BASE = 'https://eaglevirtual.com/v1/check'
+
 function oracleSource(chainId, address) {
   return {
     id: `${SOURCE_KINDS.ORACLE}:${chainId}`,
     kind: SOURCE_KINDS.ORACLE,
     chainId,
     address,
-    label: 'Chainalysis sanctions oracle',
+    label: 'Eagle Virtual (10 government sanctions lists)',
     async read(provider, account) {
-      const sanctioned = Boolean(
-        await readContract(chainId, {
-          address,
-          abi: ORACLE_ABI,
-          functionName: 'isSanctioned',
-          args: [account],
-        }),
+      const res = await fetch(
+        `${EAGLE_VIRTUAL_CHECK_BASE}/${encodeURIComponent(account)}?only=sanctions`,
       )
-      return { flagged: sanctioned, detail: sanctioned ? 'on the OFAC sanctions list' : null }
+      if (!res.ok) throw new Error(`Eagle Virtual sanctions check returned HTTP ${res.status}`)
+      const payload = await res.json()
+      const s = payload && typeof payload === 'object' ? payload.sanctions : null
+      if (!s || typeof s !== 'object' || s.complete !== true) {
+        throw new Error('Eagle Virtual sanctions lists could not be read')
+      }
+      if (s.status === 'NONE' || s.status === 'UNSANCTIONED') return { flagged: false, detail: null }
+      if (s.status !== 'SANCTIONED') throw new Error('Unexpected Eagle Virtual sanctions status')
+      const names = Array.isArray(s.listed_by_details)
+        ? s.listed_by_details.map((x) => x?.name || x?.id).filter(Boolean).join(', ')
+        : ''
+      return {
+        flagged: true,
+        detail: `on official government sanctions list${names ? ` (${names})` : ''} — Data from Eagle Virtual`,
+      }
     },
   }
 }
