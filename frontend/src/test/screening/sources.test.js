@@ -57,7 +57,6 @@ function providerAnswering(bySelector) {
 const SEL = {
   isAllowed: '0xbabcc539',
   isDenied: '0xe838dfbb',
-  isSanctioned: '0xdf592f7d',
   isBlacklisted: '0xfe575a87',
   isBlackListed: '0xe47d6060',
 }
@@ -150,12 +149,38 @@ describe('source reads — one selector, one fact', () => {
     expect(ok).toEqual({ flagged: false, detail: null })
   })
 
-  it('oracle: isSanctioned=true is flagged and names the list', async () => {
+  it('oracle: SANCTIONED is flagged and names the list; NONE/UNSANCTIONED pass', async () => {
     const oracle = screeningSourcesFor(1).find((s) => s.kind === SOURCE_KINDS.ORACLE)
-    const r = await oracle.read(providerAnswering({ [SEL.isSanctioned]: true }), ACCOUNT)
-    expect(r.flagged).toBe(true)
-    expect(r.detail).toMatch(/OFAC/)
-    expect(await oracle.read(providerAnswering({ [SEL.isSanctioned]: false }), ACCOUNT)).toEqual({ flagged: false, detail: null })
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          sanctions: {
+            status: 'SANCTIONED',
+            complete: true,
+            listed_by_details: [{ id: 'ofac', name: 'US Treasury OFAC' }],
+          },
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ sanctions: { status: 'NONE', complete: true, listed_by_details: [] } }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ sanctions: { status: 'UNSANCTIONED', complete: true, listed_by_details: [] } }),
+      })
+    vi.stubGlobal('fetch', fetchMock)
+    try {
+      const r = await oracle.read(null, ACCOUNT)
+      expect(r.flagged).toBe(true)
+      expect(r.detail).toMatch(/OFAC/)
+      expect(r.detail).toMatch(/Data from Eagle Virtual/)
+      expect(await oracle.read(null, ACCOUNT)).toEqual({ flagged: false, detail: null })
+      expect(await oracle.read(null, ACCOUNT)).toEqual({ flagged: false, detail: null })
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 
   it('issuer: uses the exact selector each issuer spells, and says whose freeze it is', async () => {
@@ -169,8 +194,23 @@ describe('source reads — one selector, one fact', () => {
     expect(t.flagged).toBe(false)
   })
 
-  it('a read that reverts REJECTS — the caller turns that into unreadable, never into clear', async () => {
+  it('a read that reverts or fails validation REJECTS — the caller turns that into unreadable, never into clear', async () => {
+    const issuer = screeningSourcesFor(1).find((s) => s.kind === SOURCE_KINDS.ISSUER)
+    await expect(issuer.read(providerAnswering({}), ACCOUNT)).rejects.toThrow()
     const oracle = screeningSourcesFor(1).find((s) => s.kind === SOURCE_KINDS.ORACLE)
-    await expect(oracle.read(providerAnswering({}), ACCOUNT)).rejects.toThrow()
+    const badPayloads = [
+      { ok: false, status: 503, json: async () => ({}) },
+      { ok: true, json: async () => ({ sanctions: { status: 'NONE', complete: false } }) },
+      { ok: true, json: async () => ({ sanctions: { status: 'UNKNOWN', complete: true } }) },
+      { ok: true, json: async () => ({}) },
+    ]
+    for (const res of badPayloads) {
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(res))
+      try {
+        await expect(oracle.read(null, ACCOUNT)).rejects.toThrow()
+      } finally {
+        vi.unstubAllGlobals()
+      }
+    }
   })
 })
